@@ -20,23 +20,23 @@ prepare_pooled_evaluation.py
   - Combines 1,664 incorrect inputs and 1,664 controls
             |
             v
-Zero-shot inference script (Hugging Face / PyTorch)
+AI Lab/run_gec.py (Hugging Face / PyTorch)
   - Runs one model at a time, one sentence at a time
   - Saves predictions as JSONL and run metadata as JSON
             |
             v
-analyze_results.py
+analysis/analyze_results.py
   - Validates model outputs and comparability
   - Computes Exact Match, control-preservation and latency metrics
             |
             +------------------------+
             |                        |
             v                        v
-calculate_gleu.py           Visualization script
+analysis/calculate_gleu.py   analysis/visualize_results.py
   - Standalone revised       - Generates PNG/PDF charts
     GEC-GLEU-style score       from analysis CSVs
 
-Optional: prepare_manual_evaluation.py
+Optional: analysis/prepare_manual_evaluation.py
   - Creates blinded Excel review forms for Munin and SnakModel
 ```
 
@@ -65,21 +65,17 @@ Pinned DaLA dataset revision:
 
 ## 3. Requirements and setup
 
-The pipeline is written in Python (Python 3.10+ for the included analysis scripts). Install the project's declared dependencies in the project root:
+The single project-root `requirements.txt` covers **DaLA dataset reconstruction, offline result analysis, visualizations, and optional Excel manual-review workbooks**. Install these dependencies from the project root:
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
-Different stages have different requirements:
+The file declares `pandas==3.0.5`, `datasets`, `numpy`, `matplotlib`, and `openpyxl`. The archived reconstruction report records **Python 3.13.5 and pandas 3.0.5**. The pandas version is pinned to match that report; the other dependency ranges are not a full historical environment lock. The pooled dataset preparation and core result-analysis scripts otherwise use the Python standard library. No GPU is required for these steps.
 
-- **Dataset reconstruction:** `pandas` and the Hugging Face `datasets` library when downloading directly from Hugging Face; local CSV inputs are also supported.
-- **Pooled dataset preparation and core analysis:** Python standard library.
-- **Model inference:** PyTorch, Transformers, Hugging Face Hub access, and a CUDA GPU. Optional 4-bit quantization uses bitsandbytes via Transformers.
-- **GEC-GLEU plots and additional visualizations:** Matplotlib; the additional visualization script also uses NumPy.
-- **Optional blinded manual-review workbooks:** `openpyxl`.
+**AI Lab inference is managed separately and does not use this `requirements.txt`.** The `AI Lab/` directory contains `run_gec.py` and two Slurm/Singularity launch scripts that rely on the AI Lab's GPU container. The standard `AI Lab/run_gec.sh` documents a container-side setup with Transformers **4.49.0**. The Munin-specific `AI Lab/run_munin.sh` creates an isolated `.munin_venv` inside the AI Lab working directory and installs Transformers **4.57.6** there, without replacing the standard environment's packages. These are instructions and behavior in the launch scripts, not two additional project-root requirements files.
 
-Model inference was designed for a GPU environment; its error messages also reference Slurm/Singularity execution. Reconstructing datasets, combining inputs, and analyzing saved results can be done separately from GPU inference.
+The archived inference metadata records **Python 3.12.9 and PyTorch 2.5.1+cu124**; the separate Transformers versions are also recorded. Reproducing model inference requires access to a compatible GPU/container and the relevant AI Lab dependencies. Installing the project-root requirements is neither necessary nor sufficient for GPU inference. Note that `run_munin.sh` defaults to a five-input smoke test (`LIMIT=5`), while `run_gec.sh` defaults to model revision `main` even though `run_gec.py` ordinarily requires a commit SHA unless `--allow-floating-revision` is supplied. See the run metadata for the resolved model commits and actual inference settings.
 
 ## 4. Step-by-step execution
 
@@ -136,20 +132,23 @@ python prepare_pooled_evaluation.py --force
 
 ### Step 3 — Run zero-shot inference
 
-The inference script accepts a Hugging Face model ID, a pinned model revision, an input CSV, a shared prompt file, and a dedicated output JSONL path. The exact **inference script filename** was not established from the shared code, so substitute the filename in your project for `<inference_script>.py` below.
+The inference script is `AI Lab/run_gec.py`, and the shared prompt is `AI Lab/gec_prompt.txt`. From the project root, a **validation-only** example using the archived Qwen2.5 3B model's resolved commit is:
 
 ```bash
-python <inference_script>.py \
-  --model <hugging-face-model-id> \
-  --model-revision <40-character-model-commit-sha> \
+python "AI Lab/run_gec.py" \
+  --model Qwen/Qwen2.5-3B-Instruct \
+  --model-revision aa8e72537993ba99e69dfaafa59ed015b17504d1 \
   --input data/pooled/evaluation_inputs.csv \
-  --prompt-file gec_prompt.txt \
-  --output outputs/<unique-model-run>.jsonl
+  --prompt-file "AI Lab/gec_prompt.txt" \
+  --output reproduced_runs/qwen25_3b_bf16.jsonl \
+  --validate-only
 ```
+
+Remove `--validate-only` to run actual inference on a suitably configured CUDA GPU with the appropriate dependencies. Use separate output files for every model, preferably in a **new directory**; do not add reproduction files to the archived `analysis/outputs/` directory, because the analyzer expects one full run per model.
 
 The same fixed prompt is passed with each input sentence in a single user message. Only the input sentence, **not the reference correction**, is supplied to the model. The script uses greedy decoding (`do_sample=False`, one beam) and evaluates a batch size of one input at a time. It also supports token limits, attention-backend selection, optional 4-bit quantization, GPU warmup, a small smoke-test limit, and a validation-only mode.
 
-For the main experiment, use a **40-character model commit SHA** rather than the floating `main` branch. Floating revisions are allowed by the script only when explicitly enabled for tests. Run each model with its own output filename, while keeping the prompt and dataset fixed.
+The code normally requires a **40-character model commit SHA**; the `--allow-floating-revision` flag allows a floating reference such as `main`. Importantly, the **archived full-run metadata actually records `model_revision: main` for all six models**, but each `.metadata.json` file also records the exact resolved model commit as `resolved_model_sha`. For a reproducible rerun, use the archived `resolved_model_sha` as `--model-revision`, the archived prompt and input files, and a fresh output directory. Model/software environments differed across runs; for example, Munin used Transformers 4.57.6 while several other models used 4.49.0.
 
 Each JSONL observation records its ID, source input, reference (for later scoring), model output, status, token counts, and latency. The accompanying `.metadata.json` file records model/environment settings and version information. Existing JSONL outputs can be resumed after consistency checks; model-generation problems are recorded instead of silently discarded.
 
@@ -158,13 +157,13 @@ Each JSONL observation records its ID, source input, reference (for later scorin
 ### Step 4 — Analyze model outputs
 
 ```bash
-python analyze_results.py \
-  --outputs outputs \
+python analysis/analyze_results.py \
+  --outputs analysis/outputs \
   --analysis-dir analysis \
   --inputs data/pooled/evaluation_inputs.csv
 ```
 
-The script reads the model JSONL outputs, excludes filenames containing `smoke`, and verifies that model runs use identical input IDs, source/reference data, prompts, and dataset hashes. It also validates paired control examples and checks the available run metadata. A full run must contain **3,328 observations per model**; partial runs are not silently scored as complete.
+The script reads the archived full-run model JSONL files from `analysis/outputs/`, excludes filenames containing `smoke`, and verifies that model runs use identical input IDs, source/reference data, prompts, and dataset hashes. For a separate new set of full runs, replace `--outputs analysis/outputs` with the directory where you saved those runs. It also validates paired control examples and checks the available run metadata. A full run must contain **3,328 observations per model**; partial runs are not silently scored as complete. The archived `analysis/validation_report.json` states `canonical_inputs_verified: false`, because that existing report was created without the optional `--inputs` cross-check. The command above enables that additional check; a fresh run produced `canonical_inputs_verified: true` without errors.
 
 Produced outputs:
 
@@ -179,7 +178,7 @@ Produced outputs:
 ### Step 5 — Calculate GEC-GLEU-style scores
 
 ```bash
-python calculate_gleu.py \
+python analysis/calculate_gleu.py \
   --input analysis/all_predictions.csv \
   --output-dir analysis/gleu
 ```
@@ -192,12 +191,12 @@ Outputs include `analysis/gleu/gleu_model_summary.csv`, `analysis/gleu/gleu_by_e
 
 ### Step 6 — Generate comparison figures
 
-The separate visualization script uses the CSVs from `analyze_results.py`. Its exact **filename** was not established from the shared code, so replace `<visualization_script>.py` with the actual project filename:
+The visualization script is `analysis/visualize_results.py`. It uses the CSVs from `analysis/analyze_results.py`:
 
 ```bash
-python <visualization_script>.py \
+python analysis/visualize_results.py \
   --analysis-dir analysis \
-  --figures-dir figures \
+  --figures-dir analysis/figures \
   --format both
 ```
 
@@ -219,9 +218,9 @@ Exact Match is a strict string comparison: a linguistically acceptable alternati
 ## 6. Optional blinded manual evaluation
 
 ```bash
-python prepare_manual_evaluation.py \
+python analysis/prepare_manual_evaluation.py \
   --input analysis/all_predictions.csv \
-  --output-dir manual_evaluation \
+  --output-dir manual_evaluation_recreated \
   --seed 4242
 ```
 
@@ -233,11 +232,11 @@ This supplementary procedure compares **Munin Apertus 8B** and **SnakModel 7B** 
 4. At least one model modifies a correct control input.
 5. A diversified random remainder from eligible observations.
 
-The script randomizes model A/B positions **per observation** and shuffles the final sample. It creates two Excel workbooks: a first-phase blind assessment without references and a second-phase assessment against the DaLA reference. It also writes a confidential model key and a sample manifest. Keep the confidential key hidden from reviewers until both phases are complete.
+The script randomizes model A/B positions **per observation** and shuffles the final sample. It creates two Excel workbooks: a first-phase blind assessment without references and an optional second-phase assessment against the DaLA reference. It also writes a confidential model key and a sample manifest. The reported manual assessment was recorded directly in the first-phase blinded workbook; no separate reference-based scoring stage is reported. The archived files are in `analysis/manual_evaluation/`. **Do not regenerate the workbooks in that directory**, since the script writes output files that could replace the archived assessment. Keep the model key separate from evaluators when conducting a new blinded assessment.
 
 This is **purposive, exploratory sampling**, not a population-representative random sample. It can illustrate model behavior and limitations but should not be presented as an unbiased estimate of performance across all inputs.
 
-A separate review-reconstruction utility can reproduce older curated review CSVs from `review_data/annotations_v1.json` after verifying dataset versions and SHA-256 signatures. These annotations are historical, AI-assisted research material, **not independent linguistic validation**, and they are **not part of the active pooled dataset generation**.
+The separate `generate_review_files.py` utility can reconstruct historical review CSVs from `review_data/annotations_v1.json` after validation, but **this annotation file is not included in the supplied repository archive**, so the utility cannot run as-is. Those historical annotations are not part of the pooled dataset generation or the model evaluation reported here.
 
 ## 7. Reproducibility and safeguards
 
@@ -246,7 +245,7 @@ The code includes several checks intended to make the comparison auditable:
 - Pinned DaLA source revision and reconstruction shuffle seed.
 - Matched error/control pairs with consistent IDs and references.
 - Input and prompt SHA-256 hashes, recorded in run metadata and checked across models.
-- Pinned model commits and recorded inference settings (e.g., token limits, precision, attention backend).
+- Resolved model commit SHAs recorded in archived run metadata, together with inference settings (e.g., token limits, precision, attention backend). The archived runs requested the floating `main` revision rather than directly pinning a commit.
 - Greedy decoding and a shared prompt, with no task-specific fine-tuning.
 - Strict checks against incomplete or mismatched model outputs.
 - Explicit tracking of failed, empty, and potentially truncated generations.
@@ -269,4 +268,4 @@ The README describes reproducibility controls present in the shared scripts; act
 - [DaLA dataset on Hugging Face](https://huggingface.co/datasets/danish-foundation-models/dala)
 - [DaLA dataset creation code](https://github.com/N-essuno/DaLA/blob/main/dala/create_dala.py)
 
-Document the shared prompt, exact model revisions, GPU/software environment, any excluded smoke-test runs, and the limitations of reference-based metrics in the final project report.
+The fixed prompt is included at `AI Lab/gec_prompt.txt`. Archived inference metadata records the actual resolved model commits and GPU/software environment; smoke-test runs are excluded from the aggregate analysis. Report the limitations of reference-based metrics when interpreting these results.
